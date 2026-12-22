@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.13e1). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d1). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.

@@ -42,7 +42,7 @@ static uint32_t localKeysPages {};
 // irkPages counts bluetoothd pages patched with the irkList set (BTLEAdvIrkPatches, 0: this bluetoothd isn't one it
 // knows). The translation state is atomic: written by the command thread, read on the USB workloop.
 static bool patchIrkList {};
-// 0.9.13e1, opt-in, ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL):
+// 0.9.14d1, opt-in, ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL):
 // -btleadvswirk (implies -btleadvirklist): IRKs stay in a kernel table instead of the controller's resolving list;
 // peer RPAs are resolved in software, the live RPA is added next to the identity in the Filter Accept List, and
 // LE Enhanced Connection Complete is rewritten back to the identity address (BTLEAdvSwIrk.hpp). Table under lengthLock.
@@ -52,11 +52,11 @@ static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
 // -btleadvhfpcodec: bluetoothd's WBS (mSBC) / UWBS (24 kHz AAC-ELD) controller gates return true and bm3_usb uses
 // USB Alt 1 for transparent SCO; Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
 // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
-// 60-byte packets (BTLEAdvHfp.hpp). kern.btleadv_hfp_lock=1 (root) refuses SCO setup.
+// 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
 static bool patchHfpCodec {};
 static uint32_t hfpCodecPages {}, hfpBm3AltPatched {}, hfpVscHandled {}, hfpVscAnswered {}, scoCount {}, hfpScoBlocked {};
 static int hfpScoLock {};
-SYSCTL_INT(_kern, OID_AUTO, btleadv_hfp_lock, CTLFLAG_RW | CTLFLAG_LOCKED, &hfpScoLock, 0,
+SYSCTL_INT(_debug, OID_AUTO, btleadv_hfp_lock, CTLFLAG_RW | CTLFLAG_LOCKED, &hfpScoLock, 0,
            "BTLEAdvFixup -btleadvhfpcodec: refuse Bluetooth HFP SCO setup when 1");
 static void *scoInPipe {}, *scoOutPipe {};
 static mach_vm_address_t orig_pipe_isoc_io {};
@@ -1388,7 +1388,7 @@ PluginConfiguration ADDPR(config) {
         if (patchSwIrk)
             noteHook("BTLEAdvSwIrkEnabled", 1);
         if (patchHfpCodec) {
-            sysctl_register_oid(&sysctl__kern_btleadv_hfp_lock);
+            sysctl_register_oid(&sysctl__debug_btleadv_hfp_lock);
             noteHook("BTLEAdvHfpCodecEnabled", 1);
         }
         {

@@ -6,7 +6,7 @@ One build per macOS version, because the bluetoothd patterns are per build:
 import argparse,hashlib,os,plistlib,re,subprocess
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NAME='BTLEAdvFixup';VERSION='0.9.13e1';IDENT='com.retropineaple.'+NAME
+NAME='BTLEAdvFixup';VERSION='0.9.14d1';IDENT='com.retropineaple.'+NAME
 def run(c): subprocess.run([str(x) for x in c],check=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)
@@ -16,7 +16,7 @@ def main():
     base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]
     bundle=a.out/(NAME+'.kext')/'Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True);objs=[]
     for s in (ROOT/'BTLEAdvFixup/kern_start.cpp',lilu/'Library/plugin_start.cpp'):
-        o=a.out/(s.stem+'.o');run(base+['-DPRODUCT_NAME='+NAME,'-DMODULE_VERSION='+VERSION,'-c',s,'-o',o]);objs.append(o)
+        o=a.out/(s.stem+'.o');run(base+['-DPRODUCT_NAME='+NAME,'-DMODULE_VERSION='0.9.14d1'-c',s,'-o',o]);objs.append(o)
     exe=bundle/'MacOS'/NAME
     # The same source gives the same kext anywhere: ld's UUID otherwise mixes in the objects' times
     # (ZERO_AR_DATE) and their folder (-oso_prefix).
