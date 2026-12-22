@@ -50,7 +50,7 @@ static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
 static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
 // -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
-// transparent SCO (0.9.14d5: IN re-framer hands on only its own whole packets; 0.9.14d4 adds ioreg diagnostics only; 0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+// transparent SCO (0.9.14d6: optional OUT re-pack, debug.btleadv_sco_outpack; 0.9.14d5: IN re-framer hands on only its own whole packets; 0.9.14d4 adds ioreg diagnostics only; 0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
 // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
 // 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
 static bool patchHfpCodec {};
@@ -58,6 +58,20 @@ static uint32_t hfpCodecPages {}, hfpBm3AltPatched {}, hfpVscHandled {}, hfpVscA
 static int hfpScoLock {};
 SYSCTL_INT(_debug, OID_AUTO, btleadv_hfp_lock, CTLFLAG_RW | CTLFLAG_LOCKED, &hfpScoLock, 0,
            "BTLEAdvFixup -btleadvhfpcodec: refuse Bluetooth HFP SCO setup when 1");
+// 0.9.14d6: OUT re-pack (BTLEAdvHfp.hpp repackScoOut). 0 = bm3_usb's packets unchanged (d5), 1 = 60-byte packets.
+// Read at every OUT submit, so it can be switched mid-call. Root-only write (no CTLFLAG_ANYBODY).
+static int scoOutPack {};
+SYSCTL_INT(_debug, OID_AUTO, btleadv_sco_outpack, CTLFLAG_RW | CTLFLAG_LOCKED, &scoOutPack, 0,
+           "BTLEAdvFixup -btleadvhfpcodec: send transparent SCO as 60-byte HCI packets when 1");
+// 0.9.14d4 diagnostics: isochronous frames the host controller reports as not transferred (missed service, too
+// late), per direction. A lost OUT frame cuts one of bm3_usb's 27-byte HCI SCO packets (3 frames at Alt 1), which the
+// controller can no longer frame; a lost IN frame drops bytes the re-framer must skip.
+static uint32_t scoInFrameErrs {}, scoOutFrameErrs {}, scoOutXfers {}, scoInLastErr {};
+// 0.9.14d6 OUT diagnostics: transfers with a non-success status or a short frame, packets by size as sent, transfers
+// re-packed / left alone, 60-byte chunks that start with a plausible AAC-ELD length byte (frame-aligned), and the
+// controller's SCO Data Buffer Overflow events with the OUT counters at the moment of the last one.
+static uint32_t scoOutXferErrs {}, scoOutShort {}, scoOutPktsSmall {}, scoOutPkts60 {}, scoOutPacked {},
+    scoOutUnpackable {}, scoOutFramesLenOk {}, scoOutFramesLenBad {}, scoBufOverflows {};
 static void *scoInPipe {}, *scoOutPipe {};
 static mach_vm_address_t orig_pipe_isoc_io {};
 static uint32_t scoInPipes {}, scoOutPipes {}, scoScanPauses {}, scoScanResumes {};
@@ -1106,6 +1120,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             uint32_t scoHandleNote = ~0u;
             uint32_t scoBufOrig = 0, scoLinkInterval = 0, scoLinkPktLen = 0;
             bool scoLinkNote = false;
+            bool scoOverflowNote = false;
             int irkAdd = -1, irkPriv = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
             if (patchSwIrk) {
@@ -1132,6 +1147,9 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 irkMissed = irkQueue.missed;
             }
             if (patchHfpCodec) {
+                // HCI Data Buffer Overflow (0x1A), Link_Type 0x00 = synchronous: the controller dropped host SCO data.
+                if (event[0] == 0x1A && size >= 3 && event[2] == 0x00)
+                    scoOverflowNote = true;
                 if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] == 0x00) {
                     const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
                     __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
@@ -1193,6 +1211,13 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             }
             if (hfpSwallowed)
                 noteHook("BTLEAdvHfpInjectedSwallowed", swallowed);
+            if (scoOverflowNote) {
+                noteHook("BTLEAdvScoBufOverflows", bumpCounter(scoBufOverflows));
+                // Where the OUT side was at the overflow: lost USB OUT frames (host) vs none (controller FIFO overrun).
+                noteHook("BTLEAdvScoOverflowAtOutXfers", __atomic_load_n(&scoOutXfers, __ATOMIC_RELAXED));
+                noteHook("BTLEAdvScoOverflowAtOutFrameErrs", __atomic_load_n(&scoOutFrameErrs, __ATOMIC_RELAXED));
+                noteHook("BTLEAdvScoOverflowAtOutPack", uint32_t(__atomic_load_n(&scoOutPack, __ATOMIC_RELAXED)));
+            }
             if (scoHandleNote != ~0u)
                 noteHook("BTLEAdvScoHandle", scoHandleNote);
             if (irkRewrote) {
@@ -1318,10 +1343,6 @@ struct ScoIsocCompletion {
     IOUSBHostIsochronousCompletion wrapped;
 };
 static uint32_t scoInPktsSeen {};
-// 0.9.14d4 diagnostics: isochronous frames the host controller reports as not transferred (missed service, too
-// late), per direction. A lost OUT frame cuts one of bm3_usb's 27-byte HCI SCO packets (3 frames at Alt 1), which the
-// controller can no longer frame; a lost IN frame drops bytes the re-framer must skip.
-static uint32_t scoInFrameErrs {}, scoOutFrameErrs {}, scoOutXfers {}, scoInLastErr {};
 // 0.9.14d5: IN frames received in full (ok) or short/empty (normal at link start and between air packets).
 static uint32_t scoInFramesOk {}, scoInFramesShort {};
 
@@ -1335,14 +1356,36 @@ static uint32_t isocFrameErrors(const IOUSBHostIsochronousFrame *frameList, uint
     return errs;
 }
 
+// OUT transfer context: the caller's closure, and when re-packed our buffer and the caller's frame request counts.
+struct ScoOutCompletion {
+    IOUSBHostIsochronousCompletion original;
+    IOMemoryDescriptor *packed;
+    uint32_t frameListCount;
+    uint16_t request[32];
+    IOUSBHostIsochronousCompletion wrapped;
+};
+
 static void scoIsocWriteDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
-    auto *ctx = static_cast<ScoIsocCompletion *>(owner);
+    auto *ctx = static_cast<ScoOutCompletion *>(owner);
     const IOUSBHostIsochronousCompletion original = ctx->original;
     const uint32_t frameListCount = ctx->frameListCount;
-    IOFree(ctx, sizeof(*ctx));
     IOReturn last = kIOReturnSuccess;
     const uint32_t errs = isocFrameErrors(frameList, frameListCount, &last);
+    uint32_t shortFrames = 0;
+    for (uint32_t i = 0; frameList && i < frameListCount; i++)
+        shortFrames += frameList[i].completeCount < frameList[i].requestCount;
+    if (ctx->packed) {
+        // bm3_usb rebuilds its frame list for every write; the caller's layout is restored all the same.
+        for (uint32_t i = 0; frameList && i < frameListCount; i++)
+            frameList[i].requestCount = ctx->request[i];
+        ctx->packed->release();
+    }
+    IOFree(ctx, sizeof(*ctx));
     const uint32_t xfers = bumpCounter(scoOutXfers);
+    if (status != kIOReturnSuccess)
+        bumpCounter(scoOutXferErrs);
+    if (shortFrames)
+        bumpCounter(scoOutShort);
     const uint32_t total = errs ? __atomic_add_fetch(&scoOutFrameErrs, errs, __ATOMIC_RELAXED) : 0;
     if (total && total == errs) {   // first error of the boot: publish at once
         noteHook("BTLEAdvScoOutFrameErrs", total);
@@ -1353,9 +1396,60 @@ static void scoIsocWriteDone(void *owner, void *, IOReturn status, IOUSBHostIsoc
         noteHook("BTLEAdvScoOutFrameErrs", __atomic_load_n(&scoOutFrameErrs, __ATOMIC_RELAXED));
         if (errs)
             noteHook("BTLEAdvScoOutLastErr", uint32_t(last));
+        noteHook("BTLEAdvScoOutXferErrs", __atomic_load_n(&scoOutXferErrs, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutShort", __atomic_load_n(&scoOutShort, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutPktsSmall", __atomic_load_n(&scoOutPktsSmall, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutPkts60", __atomic_load_n(&scoOutPkts60, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutPacked", __atomic_load_n(&scoOutPacked, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutUnpackable", __atomic_load_n(&scoOutUnpackable, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutFramesLenOk", __atomic_load_n(&scoOutFramesLenOk, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvScoOutFramesLenBad", __atomic_load_n(&scoOutFramesLenBad, __ATOMIC_RELAXED));
     }
     if (original.action)
         original.action(original.owner, original.parameter, status, frameList);
+}
+
+// Reads one OUT transfer, counts what bm3_usb sends and, with debug.btleadv_sco_outpack=1, returns a buffer holding
+// the same payload as 60-byte packets, with the frame request counts rewritten to carry it (ctx->request keeps the
+// caller's). nullptr: send the caller's data unchanged.
+static IOMemoryDescriptor *scoOutPrepare(IOMemoryDescriptor *data, IOUSBHostIsochronousFrame *frameList, uint32_t count,
+                                         ScoOutCompletion *ctx) {
+    if (!data || count > 32)
+        return nullptr;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < count; i++)
+        total += frameList[i].requestCount;
+    uint8_t in[256], out[256];
+    if (!total || total > sizeof(in) || data->prepare(kIODirectionOut) != kIOReturnSuccess)
+        return nullptr;
+    const uint32_t got = uint32_t(data->readBytes(0, in, total));
+    data->complete(kIODirectionOut);
+    BTLEAdv::ScoOutPack info {};
+    const uint32_t packedLen = got == total ? BTLEAdv::repackScoOut(in, total, out, sizeof(out), info) : 0;
+    __atomic_add_fetch(&scoOutFramesLenOk, info.framesLenOk, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&scoOutFramesLenBad, info.payload / BTLEAdv::kScoFrame - info.framesLenOk, __ATOMIC_RELAXED);
+    const bool pack = __atomic_load_n(&scoOutPack, __ATOMIC_RELAXED) == 1;
+    if (!pack || !packedLen) {
+        if (pack)
+            bumpCounter(scoOutUnpackable);
+        __atomic_add_fetch(&scoOutPktsSmall, info.smallIn, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&scoOutPkts60, info.pktsIn - info.smallIn, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    auto *packed = IOBufferMemoryDescriptor::withBytes(out, packedLen, kIODirectionOut);
+    if (!packed)
+        return nullptr;
+    // Fill the frames in order with the caller's per-frame sizes; frames past the data are sent empty.
+    uint32_t left = packedLen;
+    for (uint32_t i = 0; i < count; i++) {
+        ctx->request[i] = uint16_t(frameList[i].requestCount);
+        const uint32_t n = min(uint32_t(frameList[i].requestCount), left);
+        frameList[i].requestCount = uint16_t(n);
+        left -= n;
+    }
+    bumpCounter(scoOutPacked);
+    __atomic_add_fetch(&scoOutPkts60, packedLen / (3u + BTLEAdv::kScoFrame), __ATOMIC_RELAXED);
+    return packed;
 }
 
 static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
@@ -1471,17 +1565,24 @@ static IOReturn patched_pipe_isoc_io(void *that, IOMemoryDescriptor *dataBuffer,
             }
         }
         if (that == __atomic_load_n(&scoOutPipe, __ATOMIC_RELAXED) && frameList && frameListCount && completion) {
-            // Counted only (scoIsocWriteDone); the data and the caller's completion are unchanged.
-            auto *ctx = static_cast<ScoIsocCompletion *>(IOMalloc(sizeof(ScoIsocCompletion)));
+            // Counted (scoIsocWriteDone); with debug.btleadv_sco_outpack=1 sent as 60-byte packets (scoOutPrepare).
+            // The caller's buffer is never written; its completion is called as before.
+            auto *ctx = static_cast<ScoOutCompletion *>(IOMalloc(sizeof(ScoOutCompletion)));
             if (ctx) {
                 ctx->original = *completion;
-                ctx->buffer = nullptr;
                 ctx->frameListCount = frameListCount;
+                ctx->packed = scoOutPrepare(dataBuffer, frameList, frameListCount, ctx);
                 ctx->wrapped = {ctx, scoIsocWriteDone, nullptr};
                 const IOReturn result = FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
-                    that, dataBuffer, frameList, frameListCount, 0, &ctx->wrapped);
-                if (result != kIOReturnSuccess)
+                    that, ctx->packed ? ctx->packed : dataBuffer, frameList, frameListCount, 0, &ctx->wrapped);
+                if (result != kIOReturnSuccess) {
+                    if (ctx->packed) {
+                        for (uint32_t i = 0; i < frameListCount; i++)
+                            frameList[i].requestCount = ctx->request[i];
+                        ctx->packed->release();
+                    }
                     IOFree(ctx, sizeof(*ctx));
+                }
                 return result;
             }
         }
@@ -1538,6 +1639,7 @@ PluginConfiguration ADDPR(config) {
             noteHook("BTLEAdvSwIrkEnabled", 1);
         if (patchHfpCodec) {
             sysctl_register_oid(&sysctl__debug_btleadv_hfp_lock);
+            sysctl_register_oid(&sysctl__debug_btleadv_sco_outpack);
             noteHook("BTLEAdvHfpCodecEnabled", 1);
         }
         {

@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.14d5). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d6). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.
@@ -345,5 +345,51 @@ struct ScoReframer {
         return n;
     }
 };
+
+// 0.9.14d6, debug.btleadv_sco_outpack=1: the OUT direction. bm3_usb's isochronous writer cuts bluetoothd's 60-byte
+// AAC-ELD frames into HCI SCO packets of 3*(mps-1) bytes (5 x 24 per 15-frame transfer at Alt 1). The controller
+// treats transparent SCO as a byte stream, so if it drops one 24-byte packet (DataBufferOverflow) every later 60-byte
+// air payload is shifted by 24 bytes and the AirPods get no whole frame. Re-packed as 60-byte packets, a drop loses
+// one whole frame and alignment holds. Same handle (and flag bits), same payload bytes in the same order.
+struct ScoOutPack {
+    uint32_t pktsIn {};      // HCI packets in the transfer
+    uint32_t smallIn {};     // of them, payload length other than 60
+    uint32_t payload {};     // payload bytes
+    uint32_t framesLenOk {}; // 60-byte chunks whose byte 1 is a plausible AAC-ELD length (10..58): frame-aligned
+};
+// Parses a transfer of whole HCI SCO packets of one handle. Writes the 60-byte re-pack to `out` and returns its length
+// when the payload is a non-zero multiple of 60 and every packet is whole; otherwise returns 0 (send unchanged).
+inline uint32_t repackScoOut(const uint8_t *in, uint32_t inLen, uint8_t *out, uint32_t outCap, ScoOutPack &info) {
+    info = ScoOutPack{};
+    if (inLen < 4)
+        return 0;
+    const uint8_t h0 = in[0], h1 = in[1];
+    uint8_t pay[256];
+    uint32_t pos = 0;
+    while (pos < inLen) {
+        if (pos + 3 > inLen || in[pos] != h0 || in[pos + 1] != h1)
+            return 0;
+        const uint8_t len = in[pos + 2];
+        if (!len || pos + 3 + len > inLen || info.payload + len > sizeof(pay))
+            return 0;
+        memcpy(pay + info.payload, in + pos + 3, len);
+        info.payload += len;
+        ++info.pktsIn;
+        info.smallIn += len != kScoFrame;
+        pos += 3u + len;
+    }
+    const uint32_t n = info.payload / kScoFrame;
+    for (uint32_t k = 0; k < n; ++k)
+        info.framesLenOk += pay[k * kScoFrame + 1] >= 10 && pay[k * kScoFrame + 1] <= 58;
+    if (!n || info.payload % kScoFrame || n * (3u + kScoFrame) > outCap)
+        return 0;
+    for (uint32_t k = 0; k < n; ++k) {
+        out[k * 63] = h0;
+        out[k * 63 + 1] = h1;
+        out[k * 63 + 2] = kScoFrame;
+        memcpy(out + k * 63 + 3, pay + k * kScoFrame, kScoFrame);
+    }
+    return n * (3u + kScoFrame);
+}
 
 }  // namespace BTLEAdv

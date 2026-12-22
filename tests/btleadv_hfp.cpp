@@ -1,4 +1,4 @@
-// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d5).
+// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d6).
 // c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
 #include <assert.h>
 #include <stdio.h>
@@ -331,6 +331,53 @@ static void testIsocStream() {
       assert(b.bad == 0 && b.good == 10); }
 }
 
+// 0.9.14d6: OUT re-pack. bm3_usb's 15-frame transfer (5 x [handle, 24, payload]) becomes 2 x [handle, 60, frame],
+// byte-exact and frame-aligned. Model of the controller as a byte FIFO cut into 60-byte air payloads: with 24-byte
+// packets one dropped packet misaligns every later air payload; with 60-byte packets it loses one frame only.
+static void testOutPack() {
+    const uint16_t link = 0x201;
+    const auto frames = uwbsFrames(20, 50);                 // bluetoothd's 60-byte AAC-ELD frames
+    std::vector<std::vector<uint8_t>> xfers24, xfers60;
+    for (size_t off = 0; off < frames.size(); off += 120) {  // bm3_usb: 120 payload bytes per transfer
+        std::vector<uint8_t> pay(frames.begin() + long(off), frames.begin() + long(off + 120));
+        auto x = hciStream(pay, link, 24);
+        assert(x.size() == 135);
+        uint8_t out[256]; ScoOutPack info {};
+        const uint32_t n = repackScoOut(x.data(), uint32_t(x.size()), out, sizeof(out), info);
+        assert(n == 126 && info.pktsIn == 5 && info.smallIn == 5 && info.payload == 120 && info.framesLenOk == 2);
+        assert(out[0] == 0x01 && out[1] == 0x02 && out[2] == 60 && out[63] == 0x01 && out[64] == 0x02 && out[65] == 60);
+        assert(memcmp(out + 3, pay.data(), 60) == 0 && memcmp(out + 66, pay.data() + 60, 60) == 0);
+        // Frame layout: 14 frames of 9 bytes carry 126, the 15th is empty.
+        uint32_t left = n, frames9 = 0, empty = 0;
+        for (int i = 0; i < 15; ++i) { const uint32_t f = std::min(9u, left); left -= f; frames9 += f == 9; empty += f == 0; }
+        assert(frames9 == 14 && empty == 1 && left == 0);
+        xfers24.push_back(x); xfers60.emplace_back(out, out + n);
+    }
+    // Unpackable input is left alone: mixed handles, a cut packet, payload not a multiple of 60.
+    { ScoOutPack info {}; uint8_t out[256];
+      auto x = xfers24[0]; x[27] = 0x05; assert(repackScoOut(x.data(), uint32_t(x.size()), out, sizeof(out), info) == 0);
+      x = xfers24[0]; assert(repackScoOut(x.data(), 130, out, sizeof(out), info) == 0);
+      std::vector<uint8_t> p(frames.begin(), frames.begin() + 48); auto y = hciStream(p, link, 24);
+      assert(repackScoOut(y.data(), uint32_t(y.size()), out, sizeof(out), info) == 0 && info.payload == 48); }
+    // Controller FIFO model: drop HCI packet #k (an overflow), cut the rest into 60-byte air payloads, count air
+    // payloads that equal a whole original frame.
+    auto air = [&](const std::vector<std::vector<uint8_t>> &xs, size_t dropPkt) {
+        std::vector<uint8_t> fifo; size_t pkt = 0;
+        for (auto &x : xs) for (size_t pos = 0; pos < x.size(); ) {
+            const size_t len = x[pos + 2];
+            if (pkt++ != dropPkt) fifo.insert(fifo.end(), x.begin() + long(pos + 3), x.begin() + long(pos + 3 + len));
+            pos += 3 + len;
+        }
+        unsigned whole = 0;
+        for (size_t a = 0; a + 60 <= fifo.size(); a += 60)
+            for (size_t q = 0; q < frames.size(); q += 60) if (memcmp(fifo.data() + a, frames.data() + q, 60) == 0) { ++whole; break; }
+        return whole;
+    };
+    assert(air(xfers24, ~size_t(0)) == 20 && air(xfers60, ~size_t(0)) == 20);
+    assert(air(xfers24, 3) <= 2);     // 24-byte drop at packet 3: only the frame before it survives; later all misaligned
+    assert(air(xfers60, 3) == 19);    // 60-byte drop: exactly one frame lost, alignment kept
+}
+
 static void testBluetoothd(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { printf("skip bluetoothd scan (no %s)\n", path); return; }
@@ -361,6 +408,7 @@ int main(int argc, char **argv) {
     testReframer();
     testHangup();
     testIsocStream();
+    testOutPack();
     if (argc > 1) testBluetoothd(argv[1]);
     printf("btleadv_hfp: all passed\n");
     return 0;
