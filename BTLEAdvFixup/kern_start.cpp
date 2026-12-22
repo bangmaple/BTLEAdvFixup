@@ -50,7 +50,7 @@ static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
 static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
 // -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
-// transparent SCO (0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+// transparent SCO (0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
 // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
 // 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
 static bool patchHfpCodec {};
@@ -737,6 +737,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             IOSimpleLockLock(lengthLock);
             hfpVscQueue.clear();
             hfpInjectedScans = 0;
+            scoReframer.reset();
             IOSimpleLockUnlock(lengthLock);
         } else if ((sco && __atomic_load_n(&hfpScoLock, __ATOMIC_RELAXED)) || op == BTLEAdv::kOpBrcmVsc7E ||
                    op == BTLEAdv::kOpBrcmVsc1C) {
@@ -807,9 +808,10 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             const uint16_t handle = uint16_t((hci[3] | hci[4] << 8) & 0x0fff);
             const uint16_t scoHandle = __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED);
             if ((!scoHandle || handle == scoHandle) && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
+                // Only scanning is restored here. The controller keeps streaming the link until Disconnection
+                // Complete (166 ms at the 22:27:58 hang-up), so the link stays transparent and re-framed until then:
+                // d2 ended it here and the raw Alt 1 stream reached bluetoothd ("SCO data for unknown handle").
                 __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
-                __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
                 const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
                     that, provider, request, data, descriptor, length, completion, timeout);
                 uint8_t scan[9] = {};
@@ -1012,7 +1014,7 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
             __atomic_store_n(&scoInPipe, that, __ATOMIC_RELAXED);
             if (lengthLock) {
                 IOSimpleLockLock(lengthLock);
-                scoReframer.reset();
+                scoReframer.restart();   // new byte stream; the SCO link and its handle are unchanged
                 IOSimpleLockUnlock(lengthLock);
             }
             noteHook("BTLEAdvScoInPipes", bumpCounter(scoInPipes));
@@ -1101,6 +1103,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             bool irkRewrote = false;
             bool swResolved = false, swConnRewrote = false, scoBufClamped = false, hfpAnswered = false, hfpSwallowed = false;
             uint32_t swallowed = 0;
+            uint32_t scoHandleNote = ~0u;
             int irkAdd = -1, irkPriv = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
             if (patchSwIrk) {
@@ -1131,6 +1134,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                     const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
                     __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
                     scoReframer.handle = h;   // lengthLock is held here
+                    scoHandleNote = h;
                 }
                 if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] != 0x00 &&
                     __atomic_exchange_n(&scoScanPaused, false, __ATOMIC_RELAXED)) {
@@ -1139,6 +1143,12 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 }
                 if (event[0] == BTLEAdv::kEvtDisconnComplete && size >= 6 && event[2] == 0x00) {
                     const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
+                    if (h && h == scoReframer.handle) {
+                        // The link is gone: its partial frame is dropped and isochronous data still in flight is
+                        // handed to bluetoothd empty, until the next Synchronous Connection Complete.
+                        scoReframer.reset();
+                        scoHandleNote = 0;
+                    }
                     if (h && h == __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED)) {
                         __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
                         __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
@@ -1170,6 +1180,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 noteHook("BTLEAdvHfpScoBufClamped", 60);
             if (hfpSwallowed)
                 noteHook("BTLEAdvHfpInjectedSwallowed", swallowed);
+            if (scoHandleNote != ~0u)
+                noteHook("BTLEAdvScoHandle", scoHandleNote);
             if (irkRewrote) {
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
                 // Answers bluetoothd got that weren't success, and markers answered before their command's own
@@ -1317,7 +1329,7 @@ static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsoch
         }
         IOSimpleLockLock(lengthLock);
         scoReframer.reframe();
-        const bool active = scoReframer.active;
+        const bool active = scoReframer.replacesData();
         const uint32_t inPkts = scoReframer.inPkts, outPkts = scoReframer.outPkts;
         IOSimpleLockUnlock(lengthLock);
         if (active) {

@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.14d2). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d3). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.
@@ -177,14 +177,17 @@ inline bool swallowInjectedComplete(uint8_t *event, size_t size, uint16_t op, ui
 // 0.9.14d2: once the link's handle is known, a header that doesn't carry it is a byte-stream slip (a lost isochronous
 // frame, the link going down), so the parser moves on by one byte instead of taking payload bytes as a header (the
 // d1 build passed 8 packets with garbage handles to bluetoothd at hang-up: "SCO data for unknown handle").
+// 0.9.14d3: the re-framer belongs to the SCO link, not to the pipe. Without a handle (before Synchronous Connection
+// Complete, after Disconnection Complete) nothing is parsed and a wrapped transfer is handed on empty; every packet
+// handed on carries the learned handle. A pipe (re)open restarts the byte stream but keeps the handle: bm3_usb opens
+// the ISOC interface once the SCO link is up (after Synchronous Connection Complete set the handle), and d2's reset()
+// there cleared the handle, so its handle check most likely never ran during a call.
 struct ScoReframer {
-    uint16_t handle {};             // the SCO link's connection handle, 0 until Synchronous Connection Complete
+    uint16_t handle {};             // the SCO link's connection handle, 0 while there is no link
     uint8_t hciHdr[3] {};
     uint8_t hciHdrGot {};
     uint8_t hciNeed {};
     uint8_t hciGot {};
-    uint8_t lastH0 {};
-    uint8_t lastH1 {};
     bool active {};
     bool synced {};
     uint8_t lastSeq {};
@@ -195,13 +198,19 @@ struct ScoReframer {
     uint32_t outLen {};
 
     void reset() { *this = ScoReframer{}; }
+    // New isochronous pipe, same link.
+    void restart() { const uint16_t h = handle; reset(); handle = h; }
+    // Whether a wrapped IN transfer gets this re-framer's output in place of the controller's bytes.
+    bool replacesData() const { return active || !handle; }
 
     void feed(const uint8_t *bytes, uint32_t n) {
+        if (!handle)
+            return;
         for (uint32_t j = 0; j < n; ++j) {
             const uint8_t b = bytes[j];
             if (hciHdrGot < 3) {
                 hciHdr[hciHdrGot++] = b;
-                if (hciHdrGot == 3 && handle && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
+                if (hciHdrGot == 3 && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
                     hciHdr[0] = hciHdr[1];
                     hciHdr[1] = hciHdr[2];
                     hciHdrGot = 2;
@@ -217,8 +226,6 @@ struct ScoReframer {
             }
             if (hciNeed != kScoFrame) {
                 active = true;
-                lastH0 = hciHdr[0];
-                lastH1 = hciHdr[1] & 0x0F;
                 if (rxLen >= sizeof(rxBuf)) {
                     memmove(rxBuf, rxBuf + 1, sizeof(rxBuf) - 1);
                     rxLen = sizeof(rxBuf) - 1;
@@ -257,8 +264,8 @@ struct ScoReframer {
             }
             if (outLen + 3 + kScoFrame > sizeof(outBuf))
                 break;
-            outBuf[outLen++] = lastH0;
-            outBuf[outLen++] = lastH1;
+            outBuf[outLen++] = uint8_t(handle);
+            outBuf[outLen++] = uint8_t(handle >> 8 & 0x0F);
             outBuf[outLen++] = kScoFrame;
             memcpy(outBuf + outLen, rxBuf, kScoFrame);
             outLen += kScoFrame;

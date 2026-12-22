@@ -1,4 +1,4 @@
-// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d2).
+// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d3).
 // c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
 #include <assert.h>
 #include <stdio.h>
@@ -80,6 +80,7 @@ static void testReframer() {
         stream.insert(stream.end(), frames.begin() + long(off), frames.begin() + long(off + n));
     }
     ScoReframer r {};
+    r.handle = 0x02a;   // learned from Synchronous Connection Complete
     for (size_t off = 0; off < stream.size(); off += 9)   // Alt 1: 9 bytes per isochronous frame
         r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, stream.size() - off)));
     r.reframe();
@@ -91,6 +92,7 @@ static void testReframer() {
     }
     // 60-byte payloads (mSBC at the expected size) pass untouched: the re-framer stays inactive.
     ScoReframer p {};
+    p.handle = 0x02a;
     uint8_t pkt[63] = {0x2a, 0x20, 60};
     p.feed(pkt, sizeof(pkt)); p.reframe();
     assert(!p.active && p.outLen == 0);
@@ -106,13 +108,16 @@ static void testReframer() {
     assert(s.outPkts >= 1);
     while (s.take(out, 63) == 63)
         assert(out[0] == 0x2a && (out[1] & 0x0f) == 0x00 && out[2] == 60);
-    // Without a known handle (d1 behaviour) the same stream takes payload bytes as headers.
+    // Without a known handle (no link, or the link has ended) nothing is parsed or handed on (d1/d2 took payload
+    // bytes as headers here), and a wrapped transfer is emptied rather than passed raw.
     ScoReframer u {};
     for (size_t off = 0; off < slipped.size(); off += 9)
         u.feed(slipped.data() + off, uint32_t(std::min<size_t>(9, slipped.size() - off)));
-    assert(u.lastH0 != 0x2a || u.lastH1 != 0x00);
+    u.reframe();
+    assert(!u.active && u.rxLen == 0 && u.outLen == 0 && u.replacesData());
     // mSBC (H2 header 01 x8 every 60 bytes) never syncs as UWBS: the reason it must not reach the re-framer at all.
     ScoReframer m {};
+    m.handle = 0x02a;
     std::vector<uint8_t> msbc;
     const uint8_t h2[4] = {0x08, 0x38, 0xc8, 0xf8};
     for (int k = 0; k < 8; ++k) {
@@ -125,6 +130,54 @@ static void testReframer() {
     }
     m.reframe();
     assert(m.active && !m.synced && m.outPkts == 0);
+}
+
+// Hang-up (boot 2026-12-18 22:15, 0.9.14d2): bluetoothd logged 6x "Received SCO data for unknown handle 499 / 2047 /
+// 2220 ..." between its HCI_Disconnect and Disconnection Complete. Replays the re-framer's side of that hang-up:
+// the isochronous pipe is (re)opened after Synchronous Connection Complete, a partial frame is buffered when the
+// link goes, and isochronous bytes keep arriving after Disconnection Complete. Every packet handed on must carry
+// the learned handle, and after Disconnection Complete nothing at all may be handed on.
+static void testHangup() {
+    const uint16_t link = 0x101;
+    std::vector<uint8_t> frames;
+    for (int k = 0; k < 6; ++k) {
+        uint8_t f[60]; memset(f, 0x30 + k, sizeof(f)); f[0] = uint8_t(130 + k); f[1] = 58;
+        frames.insert(frames.end(), f, f + 60);
+    }
+    std::vector<uint8_t> stream;   // HCI SCO packets of 24-byte payload (UWBS at Alt 1), handle 0x101
+    for (size_t off = 0; off < frames.size(); off += 24) {
+        stream.push_back(uint8_t(link)); stream.push_back(uint8_t(link >> 8)); stream.push_back(24);
+        stream.insert(stream.end(), frames.begin() + long(off), frames.begin() + long(off + 24));
+    }
+    ScoReframer r {};
+    r.handle = link;                // Synchronous Connection Complete
+    r.restart();                    // bm3_usb sets the ISOC alternate setting after it: the pipe opens again
+    assert(r.handle == link);       // d2 reset() here cleared the handle, so its handle check never ran in a call
+    const size_t cut = stream.size() - 40;   // the link goes mid-packet, part of a frame is buffered
+    for (size_t off = 0; off < cut; off += 9)
+        r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, cut - off)));
+    r.reframe();
+    assert(r.active && r.synced && r.outPkts >= 3 && r.rxLen % 60 != 0);
+    uint8_t out[63];
+    unsigned good = 0;
+    while (r.take(out, 63) == 63) {
+        assert(uint16_t(out[0] | (out[1] & 0x0f) << 8) == link && out[2] == 60);
+        ++good;
+    }
+    assert(good == r.outPkts);
+    // Disconnection Complete for the SCO handle: the partial frame is dropped, the link's handle forgotten.
+    r.reset();
+    assert(r.handle == 0 && r.rxLen == 0 && r.outLen == 0 && r.replacesData());
+    // Trailing isochronous data after it: the rest of the cut packet, a packet of the old link and bytes that look
+    // like headers of other handles (0x1f3 = 499, 0x7ff = 2047, as logged).
+    std::vector<uint8_t> tail(stream.begin() + long(cut), stream.end());
+    const uint8_t junk[] = {0xf3, 0x01, 24, 0xff, 0x07, 24, 0x01, 0x01, 24};
+    tail.insert(tail.end(), junk, junk + sizeof(junk));
+    tail.insert(tail.end(), stream.begin(), stream.begin() + 54);
+    for (size_t off = 0; off < tail.size(); off += 9)
+        r.feed(tail.data() + off, uint32_t(std::min<size_t>(9, tail.size() - off)));
+    r.reframe();
+    assert(r.take(out, sizeof(out)) == 0 && r.outPkts == 0 && !r.active);
 }
 
 static void testBluetoothd(const char *path) {
@@ -154,6 +207,7 @@ int main(int argc, char **argv) {
     testSetupSync();
     testAnswers();
     testReframer();
+    testHangup();
     if (argc > 1) testBluetoothd(argv[1]);
     printf("btleadv_hfp: all passed\n");
     return 0;
