@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.14d4). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d5). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.
@@ -203,27 +203,54 @@ inline bool swallowInjectedComplete(uint8_t *event, size_t size, uint16_t op, ui
 // handed on carries the learned handle. A pipe (re)open restarts the byte stream but keeps the handle: bm3_usb opens
 // the ISOC interface once the SCO link is up (after Synchronous Connection Complete set the handle), and d2's reset()
 // there cleared the handle, so its handle check most likely never ran during a call.
+// 0.9.14d5: every wrapped IN transfer carries only this re-framer's output. d3/d4 handed the controller's raw bytes
+// on while no packet had been parsed yet (replacesData() was active || !handle): at each link start bluetoothd got
+// raw Alt 1 data (zero bytes, then packets cut at transfer edges) and logged "SCO data for unknown handle 0 / 3566 /
+// 8 ..." (12-20 04:23, the first 15-290 ms of 2 of 3 links). Length-60 packets are joined like the others (d4 dropped
+// their payload). A lost isochronous frame or transfer drops the partial packet and frame (gap()), and only whole
+// 63-byte packets go into a transfer (wholeBytes()).
 struct ScoReframer {
+    // 0.9.14d5 diagnostics. They survive reset()/restart() (per boot, not per link).
+    struct Stats {
+        uint32_t hdrSlips {};       // header searches started: a header lacked the link's handle (byte-stream slip)
+        uint32_t gaps {};           // isochronous frames or transfers lost (gap()): partial packet and frame dropped
+        uint32_t syncLosses {};     // 60-byte frame sync lost (sequence or length byte out of range)
+        uint32_t droppedBytes {};   // bytes skipped by the header search, the frame sync search and gap()
+    };
     uint16_t handle {};             // the SCO link's connection handle, 0 while there is no link
     uint8_t hciHdr[3] {};
     uint8_t hciHdrGot {};
     uint8_t hciNeed {};
     uint8_t hciGot {};
-    bool active {};
+    bool slipping {};
     bool synced {};
     uint8_t lastSeq {};
     uint32_t inPkts {}, outPkts {};
     uint8_t rxBuf[1024] {};
     uint32_t rxLen {};
-    uint8_t outBuf[1024] {};
+    uint8_t outBuf[1024] {};        // whole 63-byte packets only
     uint32_t outLen {};
+    Stats stats {};
 
-    void reset() { *this = ScoReframer{}; }
+    void reset() { const Stats s = stats; *this = ScoReframer{}; stats = s; }
     // New isochronous pipe, same link.
     void restart() { const uint16_t h = handle; reset(); handle = h; }
-    // Whether a wrapped IN transfer gets this re-framer's output in place of the controller's bytes.
-    bool replacesData() const { return active || !handle; }
 
+    // A lost isochronous frame or transfer: the bytes in it are gone, so the HCI packet being read and the 60-byte
+    // frame being joined can't be completed. Both are dropped; the header search and frame sync start again.
+    void gap() {
+        if (!handle)
+            return;
+        ++stats.gaps;
+        stats.droppedBytes += rxLen + (hciHdrGot < 3 ? hciHdrGot : hciGot + 3u);
+        hciHdrGot = 0;
+        hciGot = 0;
+        rxLen = 0;
+        synced = false;
+    }
+
+    // Header-driven (Linux btusb/h4_recv style): a 3-byte header carrying the link's handle and a non-zero length,
+    // then exactly that many payload bytes. A header without the handle is a slip: the search moves on by one byte.
     void feed(const uint8_t *bytes, uint32_t n) {
         if (!handle)
             return;
@@ -231,39 +258,43 @@ struct ScoReframer {
             const uint8_t b = bytes[j];
             if (hciHdrGot < 3) {
                 hciHdr[hciHdrGot++] = b;
-                if (hciHdrGot == 3 && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
+                if (hciHdrGot < 3)
+                    continue;
+                if (uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle || hciHdr[2] == 0) {
+                    if (!slipping) {
+                        slipping = true;
+                        ++stats.hdrSlips;
+                    }
+                    ++stats.droppedBytes;
                     hciHdr[0] = hciHdr[1];
                     hciHdr[1] = hciHdr[2];
                     hciHdrGot = 2;
                     continue;
                 }
-                if (hciHdrGot == 3) {
-                    hciNeed = hciHdr[2];
-                    hciGot = 0;
-                    if (hciNeed == 0)
-                        hciHdrGot = 0;
-                }
+                slipping = false;
+                hciNeed = hciHdr[2];
+                hciGot = 0;
                 continue;
             }
-            if (hciNeed != kScoFrame) {
-                active = true;
-                if (rxLen >= sizeof(rxBuf)) {
-                    memmove(rxBuf, rxBuf + 1, sizeof(rxBuf) - 1);
-                    rxLen = sizeof(rxBuf) - 1;
-                }
-                rxBuf[rxLen++] = b;
+            if (rxLen >= sizeof(rxBuf)) {   // the frame sync is stuck: start it again
+                stats.droppedBytes += rxLen;
+                rxLen = 0;
+                synced = false;
             }
+            rxBuf[rxLen++] = b;
             if (++hciGot >= hciNeed) {
-                if (hciNeed != kScoFrame)
-                    ++inPkts;
+                ++inPkts;
                 hciHdrGot = 0;
             }
         }
     }
 
+    void drop(uint32_t n) {
+        memmove(rxBuf, rxBuf + n, rxLen - n);
+        rxLen -= n;
+    }
+
     void reframe() {
-        if (!active)
-            return;
         while (rxLen >= kScoFrame) {
             if (!synced) {
                 if (rxLen < 3 * kScoFrame)
@@ -274,12 +305,13 @@ struct ScoReframer {
                     synced = true;
                     lastSeq = uint8_t(rxBuf[0] - 1);
                 } else {
-                    memmove(rxBuf, rxBuf + 1, rxLen - 1);
-                    --rxLen;
+                    ++stats.droppedBytes;
+                    drop(1);
                 }
                 continue;
             }
             if (uint8_t(rxBuf[0] - lastSeq) > 16 || rxBuf[1] > 58) {
+                ++stats.syncLosses;
                 synced = false;
                 continue;
             }
@@ -291,10 +323,16 @@ struct ScoReframer {
             memcpy(outBuf + outLen, rxBuf, kScoFrame);
             outLen += kScoFrame;
             lastSeq = rxBuf[0];
-            memmove(rxBuf, rxBuf + kScoFrame, rxLen - kScoFrame);
-            rxLen -= kScoFrame;
+            drop(kScoFrame);
             ++outPkts;
         }
+    }
+
+    // Bytes of whole packets that fit in an isochronous transfer of `capacity` bytes. bm3_usb drops its partial
+    // packet when a transfer fails, so a packet must never straddle two transfers.
+    uint32_t wholeBytes(uint32_t capacity) const {
+        const uint32_t n = outLen < capacity ? outLen : capacity;
+        return n - n % (3u + kScoFrame);
     }
 
     uint32_t take(uint8_t *dst, uint32_t max) {

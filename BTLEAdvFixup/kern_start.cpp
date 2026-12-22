@@ -50,7 +50,7 @@ static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
 static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
 // -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
-// transparent SCO (0.9.14d4 adds ioreg diagnostics only; 0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+// transparent SCO (0.9.14d5: IN re-framer hands on only its own whole packets; 0.9.14d4 adds ioreg diagnostics only; 0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
 // as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
 // 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
 static bool patchHfpCodec {};
@@ -1322,6 +1322,8 @@ static uint32_t scoInPktsSeen {};
 // late), per direction. A lost OUT frame cuts one of bm3_usb's 27-byte HCI SCO packets (3 frames at Alt 1), which the
 // controller can no longer frame; a lost IN frame drops bytes the re-framer must skip.
 static uint32_t scoInFrameErrs {}, scoOutFrameErrs {}, scoOutXfers {}, scoInLastErr {};
+// 0.9.14d5: IN frames received in full (ok) or short/empty (normal at link start and between air packets).
+static uint32_t scoInFramesOk {}, scoInFramesShort {};
 
 static uint32_t isocFrameErrors(const IOUSBHostIsochronousFrame *frameList, uint32_t count, IOReturn *last) {
     uint32_t errs = 0;
@@ -1373,37 +1375,53 @@ static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsoch
     // A hold this call took is the only one released here (as in rewriteCompletion, PR #61).
     if ((status == kIOReturnSuccess || status == kIOReturnUnderrun) && frameList && buffer &&
         buffer->prepare(kIODirectionInOut) == kIOReturnSuccess) {
-        uint32_t offset = 0;
+        uint32_t offset = 0, capacity = 0, ok = 0, shortFrames = 0;
         for (uint32_t i = 0; i < frameListCount; i++) {
-            const uint32_t complete = frameList[i].completeCount;
-            if ((frameList[i].status == kIOReturnSuccess || frameList[i].status == kIOReturnUnderrun) && complete) {
-                uint8_t chunk[128];
-                const uint32_t got = uint32_t(buffer->readBytes(offset, chunk, min(complete, uint32_t(sizeof(chunk)))));
+            const uint32_t request = frameList[i].requestCount, complete = frameList[i].completeCount;
+            const IOReturn fs = frameList[i].status;
+            capacity += min(request, uint32_t(128));
+            if (fs == kIOReturnSuccess || fs == kIOReturnUnderrun) {
+                // Short and empty frames are normal: the bytes that did arrive are contiguous with the next frame's.
+                ++(complete < request ? shortFrames : ok);
+                if (complete) {
+                    uint8_t chunk[128];
+                    const uint32_t got = uint32_t(buffer->readBytes(offset, chunk, min(complete, uint32_t(sizeof(chunk)))));
+                    IOSimpleLockLock(lengthLock);
+                    scoReframer.feed(chunk, got);
+                    IOSimpleLockUnlock(lengthLock);
+                }
+            } else {
                 IOSimpleLockLock(lengthLock);
-                scoReframer.feed(chunk, got);
+                scoReframer.gap();
                 IOSimpleLockUnlock(lengthLock);
             }
-            offset += frameList[i].requestCount;
+            offset += request;
         }
+        __atomic_add_fetch(&scoInFramesOk, ok, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&scoInFramesShort, shortFrames, __ATOMIC_RELAXED);
         IOSimpleLockLock(lengthLock);
         scoReframer.reframe();
-        const bool active = scoReframer.replacesData();
+        uint32_t budget = scoReframer.wholeBytes(capacity);
         const uint32_t inPkts = scoReframer.inPkts, outPkts = scoReframer.outPkts;
+        const BTLEAdv::ScoReframer::Stats stats = scoReframer.stats;
         IOSimpleLockUnlock(lengthLock);
-        if (active) {
-            offset = 0;
-            for (uint32_t i = 0; i < frameListCount; i++) {
-                const uint32_t request = frameList[i].requestCount;
-                uint8_t chunk[128];
+        // Only re-framed packets are handed on (none before the link's handle is known): never the controller's bytes.
+        offset = 0;
+        for (uint32_t i = 0; i < frameListCount; i++) {
+            const uint32_t request = frameList[i].requestCount;
+            uint8_t chunk[128];
+            uint32_t take = 0;
+            if (budget) {
                 IOSimpleLockLock(lengthLock);
-                const uint32_t take = scoReframer.take(chunk, min(request, uint32_t(sizeof(chunk))));
+                take = scoReframer.take(chunk, min(min(request, uint32_t(sizeof(chunk))), budget));
                 IOSimpleLockUnlock(lengthLock);
-                if (take)
-                    buffer->writeBytes(offset, chunk, take);
-                frameList[i].completeCount = take;
-                frameList[i].status = kIOReturnSuccess;
-                offset += request;
+                budget -= take;
             }
+            if (take)
+                buffer->writeBytes(offset, chunk, take);
+            frameList[i].completeCount = take;
+            frameList[i].status = kIOReturnSuccess;
+            offset += request;
         }
         buffer->complete(kIODirectionInOut);
         // Counters only, published from the completion like the pipe counters (noteHook is used there too).
@@ -1413,7 +1431,18 @@ static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsoch
             noteHook("BTLEAdvScoReframedOut", outPkts);
             noteHook("BTLEAdvScoInFrameErrs", __atomic_load_n(&scoInFrameErrs, __ATOMIC_RELAXED));
             noteHook("BTLEAdvScoInLastErr", __atomic_load_n(&scoInLastErr, __ATOMIC_RELAXED));
+            noteHook("BTLEAdvScoInFramesOk", __atomic_load_n(&scoInFramesOk, __ATOMIC_RELAXED));
+            noteHook("BTLEAdvScoInFramesShort", __atomic_load_n(&scoInFramesShort, __ATOMIC_RELAXED));
+            noteHook("BTLEAdvScoInHdrSlips", stats.hdrSlips);
+            noteHook("BTLEAdvScoInGaps", stats.gaps);
+            noteHook("BTLEAdvScoInSyncLosses", stats.syncLosses);
+            noteHook("BTLEAdvScoInDroppedBytes", stats.droppedBytes);
         }
+    } else if (lengthLock) {
+        // The whole transfer failed (bm3_usb ignores its data and drops its own partial packet): a gap in the stream.
+        IOSimpleLockLock(lengthLock);
+        scoReframer.gap();
+        IOSimpleLockUnlock(lengthLock);
     }
     if (original.action)
         original.action(original.owner, original.parameter, status, frameList);

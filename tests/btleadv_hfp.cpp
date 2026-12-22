@@ -1,4 +1,4 @@
-// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d3).
+// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d5).
 // c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
 #include <assert.h>
 #include <stdio.h>
@@ -99,18 +99,22 @@ static void testReframer() {
     for (size_t off = 0; off < stream.size(); off += 9)   // Alt 1: 9 bytes per isochronous frame
         r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, stream.size() - off)));
     r.reframe();
-    assert(r.active && r.synced && r.outPkts == 8 && r.outLen == 8 * 63);
+    assert(r.synced && r.outPkts == 8 && r.outLen == 8 * 63);
     uint8_t out[63];
     for (int k = 0; k < 8; ++k) {
         assert(r.take(out, 63) == 63);
         assert(out[0] == 0x2a && out[1] == 0x00 && out[2] == 60 && memcmp(out + 3, frames.data() + 60 * k, 60) == 0);
     }
-    // 60-byte payloads (mSBC at the expected size) pass untouched: the re-framer stays inactive.
+    // 0.9.14d5: length-60 packets are joined like the others (d4 dropped their payload and handed raw bytes on).
     ScoReframer p {};
     p.handle = 0x02a;
-    uint8_t pkt[63] = {0x2a, 0x20, 60};
-    p.feed(pkt, sizeof(pkt)); p.reframe();
-    assert(!p.active && p.outLen == 0);
+    for (int k = 0; k < 4; ++k) {
+        uint8_t pkt[63] = {0x2a, 0x20, 60};
+        memcpy(pkt + 3, frames.data() + 60 * k, 60);
+        p.feed(pkt, sizeof(pkt));
+    }
+    p.reframe();
+    assert(p.synced && p.outPkts == 4 && p.inPkts == 4);
 
     // A slipped byte stream (a lost isochronous frame) with the link's handle known: the parser resyncs on the next
     // header that carries the handle, and every packet handed to bluetoothd carries it (d1 passed garbage handles).
@@ -129,7 +133,7 @@ static void testReframer() {
     for (size_t off = 0; off < slipped.size(); off += 9)
         u.feed(slipped.data() + off, uint32_t(std::min<size_t>(9, slipped.size() - off)));
     u.reframe();
-    assert(!u.active && u.rxLen == 0 && u.outLen == 0 && u.replacesData());
+    assert(u.rxLen == 0 && u.outLen == 0 && u.inPkts == 0);
     // mSBC (H2 header 01 x8 every 60 bytes) never syncs as UWBS: the reason it must not reach the re-framer at all.
     ScoReframer m {};
     m.handle = 0x02a;
@@ -144,7 +148,7 @@ static void testReframer() {
         m.feed(hdr, 3); m.feed(msbc.data() + off, 24);
     }
     m.reframe();
-    assert(m.active && !m.synced && m.outPkts == 0);
+    assert(m.inPkts == 20 && !m.synced && m.outPkts == 0);
 }
 
 // Hang-up (boot 2026-12-18 22:15, 0.9.14d2): bluetoothd logged 6x "Received SCO data for unknown handle 499 / 2047 /
@@ -172,7 +176,7 @@ static void testHangup() {
     for (size_t off = 0; off < cut; off += 9)
         r.feed(stream.data() + off, uint32_t(std::min<size_t>(9, cut - off)));
     r.reframe();
-    assert(r.active && r.synced && r.outPkts >= 3 && r.rxLen % 60 != 0);
+    assert(r.synced && r.outPkts >= 3 && r.rxLen % 60 != 0);
     uint8_t out[63];
     unsigned good = 0;
     while (r.take(out, 63) == 63) {
@@ -182,7 +186,7 @@ static void testHangup() {
     assert(good == r.outPkts);
     // Disconnection Complete for the SCO handle: the partial frame is dropped, the link's handle forgotten.
     r.reset();
-    assert(r.handle == 0 && r.rxLen == 0 && r.outLen == 0 && r.replacesData());
+    assert(r.handle == 0 && r.rxLen == 0 && r.outLen == 0);
     // Trailing isochronous data after it: the rest of the cut packet, a packet of the old link and bytes that look
     // like headers of other handles (0x1f3 = 499, 0x7ff = 2047, as logged).
     std::vector<uint8_t> tail(stream.begin() + long(cut), stream.end());
@@ -192,7 +196,139 @@ static void testHangup() {
     for (size_t off = 0; off < tail.size(); off += 9)
         r.feed(tail.data() + off, uint32_t(std::min<size_t>(9, tail.size() - off)));
     r.reframe();
-    assert(r.take(out, sizeof(out)) == 0 && r.outPkts == 0 && !r.active);
+    assert(r.take(out, sizeof(out)) == 0 && r.outPkts == 0 && r.inPkts == 0);
+}
+
+// 0.9.14d5: the IN stream as bm3_usb's isochronous reads see it at Alt 1 (15 frames of 9 bytes per transfer), with
+// the controller's 24-byte packets for link 0x201. Models the kernel completion: each frame's completeCount bytes
+// are fed, a frame with an error status is a gap(), and only whole 63-byte packets are handed on per transfer.
+struct IsoFrame { uint32_t request, complete; bool err; };
+static std::vector<uint8_t> uwbsFrames(int count, uint8_t seq0) {
+    std::vector<uint8_t> f;
+    for (int k = 0; k < count; ++k) {
+        // AAC-ELD payload looks random; a constant fill would fake the sequence/length pattern at offset 59.
+        static uint32_t lcg = 12345;
+        uint8_t x[60];
+        for (auto &v : x) { lcg = lcg * 1103515245u + 12345u; v = uint8_t(lcg >> 16); }
+        x[0] = uint8_t(seq0 + k); x[1] = uint8_t(20 + (k % 30));
+        f.insert(f.end(), x, x + 60);
+    }
+    return f;
+}
+static std::vector<uint8_t> hciStream(const std::vector<uint8_t> &payload, uint16_t h, size_t len) {
+    std::vector<uint8_t> s;
+    for (size_t off = 0; off < payload.size(); off += len) {
+        const size_t n = std::min(len, payload.size() - off);
+        s.push_back(uint8_t(h)); s.push_back(uint8_t(h >> 8)); s.push_back(uint8_t(n));
+        s.insert(s.end(), payload.begin() + long(off), payload.begin() + long(off + n));
+    }
+    return s;
+}
+// Runs one transfer; returns the bytes handed to bm3_usb (concatenated completeCounts).
+static std::vector<uint8_t> transfer(ScoReframer &r, const uint8_t *data, const IsoFrame *fr, size_t nf) {
+    uint32_t capacity = 0; size_t off = 0;
+    for (size_t i = 0; i < nf; ++i) {
+        capacity += fr[i].request;
+        if (fr[i].err) r.gap(); else r.feed(data + off, fr[i].complete);
+        off += fr[i].request;
+    }
+    r.reframe();
+    uint32_t budget = r.wholeBytes(capacity);
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < nf; ++i) {
+        uint8_t chunk[128];
+        const uint32_t t = budget ? r.take(chunk, std::min(fr[i].request, budget)) : 0;
+        budget -= t;
+        out.insert(out.end(), chunk, chunk + t);
+    }
+    return out;
+}
+// bm3_usb's side (0x1000ecd9c): stream reassembly of 3-byte headers + length; counts packets per handle.
+struct Bm3 { std::vector<uint8_t> part; unsigned good = 0, bad = 0; std::vector<uint8_t> payload;
+    void push(const std::vector<uint8_t> &b, uint16_t link) {
+        for (uint8_t x : b) {
+            part.push_back(x);
+            if (part.size() >= 3 && part.size() == size_t(3 + part[2])) {
+                if (uint16_t(part[0] | (part[1] & 0x0f) << 8) == link && part[2] == 60) {
+                    ++good; payload.insert(payload.end(), part.begin() + 3, part.end());
+                } else ++bad;
+                part.clear();
+            }
+        }
+    }
+    void transferFailed() { part.clear(); }
+};
+static void runStream(ScoReframer &r, Bm3 &b, const std::vector<uint8_t> &s, uint16_t link,
+                      const std::vector<std::pair<size_t, IsoFrame>> &special = {}) {
+    // 15 frames of 9 bytes per transfer; `special` overrides frame i (global index).
+    size_t pos = 0, gi = 0;
+    while (pos < s.size()) {
+        IsoFrame fr[15]; std::vector<uint8_t> data(135, 0);
+        size_t dpos = 0;
+        for (int i = 0; i < 15; ++i, ++gi) {
+            IsoFrame f {9, 9, false};
+            for (auto &sp : special) if (sp.first == gi) f = sp.second;
+            const size_t avail = s.size() > pos ? s.size() - pos : 0;
+            if (f.complete > avail) f.complete = uint32_t(avail);
+            memcpy(data.data() + dpos, s.data() + pos, f.complete);
+            // An errored frame's bytes are lost on the bus: the stream still moves on by what the device sent.
+            pos += f.err ? 9 : f.complete;
+            dpos += 9;
+            fr[i] = f;
+        }
+        b.push(transfer(r, data.data(), fr, 15), link);
+    }
+}
+static void testIsocStream() {
+    const uint16_t link = 0x201;
+    const auto pay = uwbsFrames(40, 7);
+    const auto s = hciStream(pay, link, 24);
+    // Clean stream: every frame reaches bm3 with the handle, 0 bad packets, payload byte-exact.
+    { ScoReframer r {}; r.handle = link; Bm3 b; runStream(r, b, s, link);
+      r.reframe(); while (r.outLen) { uint8_t c[63]; std::vector<uint8_t> v(c, c + r.take(c, 63)); b.push(v, link); }
+      assert(b.bad == 0 && b.good == 40 && b.payload == pay && r.stats.hdrSlips == 0 && r.stats.gaps == 0); }
+    // Headers split across frames and transfers (9-byte frames cut every 27-byte packet at 0/9/18): covered above.
+    // Short and empty frames (the controller had nothing yet): contiguous bytes, nothing lost.
+    { std::vector<std::pair<size_t, IsoFrame>> sp {{3, {9, 0, false}}, {4, {9, 4, false}}, {17, {9, 1, false}}, {29, {9, 0, false}}};
+      ScoReframer r {}; r.handle = link; Bm3 b; runStream(r, b, s, link, sp);
+      r.reframe(); while (r.outLen) { uint8_t c[63]; std::vector<uint8_t> v(c, c + r.take(c, 63)); b.push(v, link); }
+      assert(b.bad == 0 && b.good == 40 && b.payload == pay && r.stats.gaps == 0); }
+    // Errored frames mid-packet and mid-header: partial packet and frame dropped, resync on the handle, never a
+    // packet with another handle, and every frame handed on is one of the originals (no spliced frames).
+    { std::vector<std::pair<size_t, IsoFrame>> sp {{20, {9, 0, true}}, {61, {9, 0, true}}, {62, {9, 0, true}}, {100, {9, 0, true}}};
+      ScoReframer r {}; r.handle = link; Bm3 b; runStream(r, b, s, link, sp);
+      assert(b.bad == 0 && b.good >= 20 && b.good < 40 && r.stats.gaps == 4 && r.stats.hdrSlips >= 1);
+      for (size_t k = 0; k < b.payload.size(); k += 60) {
+          bool found = false;
+          for (size_t q = 0; q < pay.size(); q += 60) found |= memcmp(b.payload.data() + k, pay.data() + q, 60) == 0;
+          assert(found);
+      } }
+    // Link start: wrapped transfers before Synchronous Connection Complete, then zero-filled frames (the 12-20
+    // "unknown handle 0" burst), then the stream. d4 handed the zeros on raw; d5 hands on only its packets.
+    { ScoReframer r {}; Bm3 b;
+      std::vector<uint8_t> zeros(270, 0);
+      runStream(r, b, zeros, link);                 // no handle yet: nothing parsed, nothing handed on
+      assert(b.good == 0 && b.bad == 0 && r.inPkts == 0);
+      r.handle = link; r.restart();
+      std::vector<uint8_t> z2(135, 0); z2.insert(z2.end(), s.begin(), s.end());
+      runStream(r, b, z2, link);
+      assert(b.bad == 0 && b.good >= 35 && r.stats.hdrSlips == 1 && r.stats.droppedBytes >= 135); }
+    // A failed transfer while a packet would straddle it: bm3 drops its partial, so packets must be whole per transfer.
+    { ScoReframer r {}; r.handle = link;
+      const auto s2 = hciStream(uwbsFrames(6, 1), link, 24);
+      r.feed(s2.data(), uint32_t(s2.size())); r.reframe();
+      assert(r.outLen == 6 * 63 && r.wholeBytes(135) == 126 && r.wholeBytes(62) == 0 && r.wholeBytes(1000) == 378); }
+    // Handle change (new link 0x101 after Disconnection Complete): old-link bytes are not parsed, new ones carry 0x101.
+    { ScoReframer r {}; r.handle = link; Bm3 b;
+      const auto a = hciStream(uwbsFrames(6, 1), link, 24);
+      r.feed(a.data(), 50); r.reset();             // link gone mid-stream
+      r.handle = 0x101;
+      std::vector<uint8_t> mixed(a.begin() + 50, a.end());
+      const auto c = hciStream(uwbsFrames(10, 90), 0x101, 24);
+      mixed.insert(mixed.end(), c.begin(), c.end());
+      runStream(r, b, mixed, 0x101);
+      r.reframe(); while (r.outLen) { uint8_t q[63]; std::vector<uint8_t> v(q, q + r.take(q, 63)); b.push(v, 0x101); }
+      assert(b.bad == 0 && b.good == 10); }
 }
 
 static void testBluetoothd(const char *path) {
@@ -224,6 +360,7 @@ int main(int argc, char **argv) {
     testSyncConnParams();
     testReframer();
     testHangup();
+    testIsocStream();
     if (argc > 1) testBluetoothd(argv[1]);
     printf("btleadv_hfp: all passed\n");
     return 0;
