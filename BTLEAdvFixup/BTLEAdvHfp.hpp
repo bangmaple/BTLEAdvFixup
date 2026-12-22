@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.14d1). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d2). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.
@@ -24,11 +24,16 @@ static const uint8_t kLeExtScanDisable[9] = {uint8_t(kOpLeExtScanEnable & 0xff),
 static constexpr uint8_t kScoFrame = 60;
 
 // bluetoothd 26.7.3 (25G342) x86_64, checked read-only on this machine (one hit each, inside one page):
-// WBS gate at file 0x378738 and UWBS gate at 0x378784, bm3_usb Alt site at 0xecba8 (controller-ID range checks) become "return true";
-// bm3_usb's alternate setting for transparent SCO (2 + 2*(type==3) = Alt 4) becomes 2 - (type==3) = Alt 1, both in
-// the SetInterface argument and in the value it stores at +0x61.
+// the UWBS gate at file 0x378784 (controller-ID range check) becomes "return true"; bm3_usb's alternate setting for
+// transparent SCO at 0xecba8 (2 + 2*(type==3) = Alt 4) becomes 2 - (type==3) = Alt 1, both in the SetInterface argument
+// and in the value it stores at +0x61.
+// The WBS (mSBC) gate at 0x378738 stays stock (false) since 0.9.14d2. bluetoothd's mSBC path moves 16 kHz linear PCM
+// over HCI and leaves mSBC coding to the controller (Apple/Broadcom on-chip codec): calculateSleepIntervalInUs uses
+// size/32000 s for codec 2 (120 B every 3750 us), "Restore macOS maxScoPacketSize for mSBC - 120", and
+// BTAudioHALPlugin has no HFP mSBC codec ("non-frame based codec"). The Intel controller carries transparent air
+// bytes unchanged, so with that gate on, PCM went on air as "mSBC" and 32 kB/s overran Alt 1 (bm3 TX ring full,
+// status 1205). With it off, mSBC-only headsets use CVSD (stock) and AirPods use UWBS (AAC-ELD, encoded on the host).
 static const uint8_t kHfpRetTrue[3] {0xb0, 0x01, 0xc3};  // movb $1, %al; retq
-static const uint8_t kHfpSigWbs[16] {0x55,0x48,0x89,0xe5,0xe8,0x31,0xfd,0x01,0x00,0x8b,0x88,0x34,0x03,0x00,0x00,0x8d};
 static const uint8_t kHfpSigUwbs[16] {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0xe8,0xde,0xfc,0x01,0x00};
 static const uint8_t kHfpSigBm3Alt[21] {0x45,0x31,0xff,0x80,0xfa,0x03,0x41,0x0f,0x94,0xc7,0x48,0x8b,0x06,
                                         0x42,0x8d,0x34,0x7d,0x02,0x00,0x00,0x00};
@@ -43,13 +48,10 @@ inline const uint8_t *hfpFind(const uint8_t *p, size_t size, const uint8_t *sig,
     return nullptr;
 }
 
-// Patches one validated bluetoothd page in place. Returns the codec gates patched; *bm3 gets 1 if the Alt site was.
+// Patches one validated bluetoothd page in place. Returns the codec gates patched (UWBS only); *bm3 gets 1 if the
+// Alt site was.
 inline unsigned applyHfpPagePatches(uint8_t *page, size_t size, unsigned *bm3) {
     unsigned applied = 0;
-    if (const uint8_t *hit = hfpFind(page, size, kHfpSigWbs, sizeof(kHfpSigWbs))) {
-        memcpy(page + (hit - page), kHfpRetTrue, sizeof(kHfpRetTrue));
-        ++applied;
-    }
     if (const uint8_t *hit = hfpFind(page, size, kHfpSigUwbs, sizeof(kHfpSigUwbs))) {
         memcpy(page + (hit - page), kHfpRetTrue, sizeof(kHfpRetTrue));
         ++applied;
@@ -154,11 +156,29 @@ inline bool isMarkerComplete(const uint8_t *event, size_t size) {
     return size >= 6 && event[0] == kEvtCmdComplete && event[3] == 0x01 && event[4] == 0x10;
 }
 
-// SCO IN re-framer (fork 88c6b8c, unchanged logic). The controller's HCI SCO packets on the isochronous IN pipe carry
+// The Command Complete of a command this kext sent on its own (the LE scan pause/resume around transparent SCO) is
+// not bluetoothd's: passed on, it logs "Command Complete, orphan event" and a simulated fault (reason 635). It becomes
+// the spec's No-Operation Command Complete (opcode 0x0000), which only carries Num_HCI_Command_Packets; bluetoothd
+// 26.7.3 takes the credit and skips the rest (OI HCI event handler: opcode == 0 -> credit update only). Same length,
+// rewritten in place. pending counts the injected commands of that opcode still owed a completion.
+inline bool swallowInjectedComplete(uint8_t *event, size_t size, uint16_t op, uint8_t &pending) {
+    if (!pending || size < 6 || event[0] != kEvtCmdComplete || event[1] < 3 || uint16_t(event[3] | event[4] << 8) != op)
+        return false;
+    --pending;
+    event[3] = 0;
+    event[4] = 0;
+    return true;
+}
+
+// SCO IN re-framer (fork 88c6b8c). The controller's HCI SCO packets on the isochronous IN pipe carry
 // a payload length other than 60 for UWBS at Alt 1; their payloads are joined, cut into the 60-byte frames bluetoothd
 // expects (each starts with a sequence byte that steps by 1-2 and a length byte 10..58), and handed back as
-// 63-byte HCI SCO packets (handle header + length 60).
+// 63-byte HCI SCO packets (handle header + length 60). Only UWBS reaches it since 0.9.14d2 (mSBC is never negotiated).
+// 0.9.14d2: once the link's handle is known, a header that doesn't carry it is a byte-stream slip (a lost isochronous
+// frame, the link going down), so the parser moves on by one byte instead of taking payload bytes as a header (the
+// d1 build passed 8 packets with garbage handles to bluetoothd at hang-up: "SCO data for unknown handle").
 struct ScoReframer {
+    uint16_t handle {};             // the SCO link's connection handle, 0 until Synchronous Connection Complete
     uint8_t hciHdr[3] {};
     uint8_t hciHdrGot {};
     uint8_t hciNeed {};
@@ -181,6 +201,12 @@ struct ScoReframer {
             const uint8_t b = bytes[j];
             if (hciHdrGot < 3) {
                 hciHdr[hciHdrGot++] = b;
+                if (hciHdrGot == 3 && handle && uint16_t(hciHdr[0] | (hciHdr[1] & 0x0F) << 8) != handle) {
+                    hciHdr[0] = hciHdr[1];
+                    hciHdr[1] = hciHdr[2];
+                    hciHdrGot = 2;
+                    continue;
+                }
                 if (hciHdrGot == 3) {
                     hciNeed = hciHdr[2];
                     hciGot = 0;

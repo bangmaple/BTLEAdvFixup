@@ -1,4 +1,4 @@
-// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.13e1).
+// Host test for BTLEAdvHfp.hpp and BTLEAdvSwIrk.hpp (0.9.14d2).
 // c++ -std=c++17 -I BTLEAdvFixup tests/btleadv_hfp.cpp -o /tmp/t && /tmp/t [x86_64 bluetoothd slice]
 #include <assert.h>
 #include <stdio.h>
@@ -50,6 +50,18 @@ static void testAnswers() {
     assert(memcmp(ev2, st, 6) == 0);
     OpQueue q {}; uint16_t op;
     assert(q.push(1) && q.push(2)); q.dropNewest(); assert(q.pop(op) && op == 1 && !q.pop(op));
+    // Our own LE scan pause's Command Complete becomes the No-Operation Command Complete (opcode 0); bluetoothd's
+    // own one, or any once nothing is owed, passes untouched.
+    uint8_t pending = 1;
+    uint8_t cc[6] = {0x0e, 4, 1, 0x42, 0x20, 0x00};
+    assert(swallowInjectedComplete(cc, 6, kOpLeExtScanEnable, pending) && pending == 0);
+    const uint8_t nop[6] = {0x0e, 4, 1, 0x00, 0x00, 0x00};
+    assert(memcmp(cc, nop, 6) == 0);
+    uint8_t cc2[6] = {0x0e, 4, 1, 0x42, 0x20, 0x00};
+    assert(!swallowInjectedComplete(cc2, 6, kOpLeExtScanEnable, pending) && cc2[3] == 0x42);
+    pending = 1;
+    uint8_t other[6] = {0x0e, 4, 1, 0x28, 0x04, 0x00};
+    assert(!swallowInjectedComplete(other, 6, kOpLeExtScanEnable, pending) && pending == 1);
     uint8_t rbs[14] = {0x0e, 0x0b, 1, 0x05, 0x10, 0x00, 0xfd, 0x03, 0x60, 0x08, 0x00, 0x08, 0x00};
     assert(clampScoBufferSize(rbs, 14) && rbs[8] == 60 && !clampScoBufferSize(rbs, 14));
 }
@@ -82,6 +94,37 @@ static void testReframer() {
     uint8_t pkt[63] = {0x2a, 0x20, 60};
     p.feed(pkt, sizeof(pkt)); p.reframe();
     assert(!p.active && p.outLen == 0);
+
+    // A slipped byte stream (a lost isochronous frame) with the link's handle known: the parser resyncs on the next
+    // header that carries the handle, and every packet handed to bluetoothd carries it (d1 passed garbage handles).
+    ScoReframer s {};
+    s.handle = 0x02a;
+    std::vector<uint8_t> slipped(stream.begin() + 40, stream.end());   // starts mid-payload
+    for (size_t off = 0; off < slipped.size(); off += 9)
+        s.feed(slipped.data() + off, uint32_t(std::min<size_t>(9, slipped.size() - off)));
+    s.reframe();
+    assert(s.outPkts >= 1);
+    while (s.take(out, 63) == 63)
+        assert(out[0] == 0x2a && (out[1] & 0x0f) == 0x00 && out[2] == 60);
+    // Without a known handle (d1 behaviour) the same stream takes payload bytes as headers.
+    ScoReframer u {};
+    for (size_t off = 0; off < slipped.size(); off += 9)
+        u.feed(slipped.data() + off, uint32_t(std::min<size_t>(9, slipped.size() - off)));
+    assert(u.lastH0 != 0x2a || u.lastH1 != 0x00);
+    // mSBC (H2 header 01 x8 every 60 bytes) never syncs as UWBS: the reason it must not reach the re-framer at all.
+    ScoReframer m {};
+    std::vector<uint8_t> msbc;
+    const uint8_t h2[4] = {0x08, 0x38, 0xc8, 0xf8};
+    for (int k = 0; k < 8; ++k) {
+        uint8_t f[60]; memset(f, 0x55, sizeof(f)); f[0] = 0x01; f[1] = h2[k & 3]; f[2] = 0xad;
+        msbc.insert(msbc.end(), f, f + 60);
+    }
+    for (size_t off = 0; off < msbc.size(); off += 24) {
+        uint8_t hdr[3] = {0x2a, 0x20, 24};
+        m.feed(hdr, 3); m.feed(msbc.data() + off, 24);
+    }
+    m.reframe();
+    assert(m.active && !m.synced && m.outPkts == 0);
 }
 
 static void testBluetoothd(const char *path) {
@@ -97,7 +140,13 @@ static void testBluetoothd(const char *path) {
         bm3Pages += bm3;
     }
     printf("bluetoothd: %u codec gates, %u bm3 Alt sites\n", gates, bm3Pages);
-    assert(gates == 2 && bm3Pages == 1);
+    // UWBS gate + bm3 Alt site only; the WBS (mSBC) gate's bytes stay stock.
+    const uint8_t wbs[16] {0x55,0x48,0x89,0xe5,0xe8,0x31,0xfd,0x01,0x00,0x8b,0x88,0x34,0x03,0x00,0x00,0x8d};
+    unsigned wbsHits = 0;
+    for (size_t off = 0; off + sizeof(wbs) <= b.size(); ++off)
+        wbsHits += b[off] == 0x55 && memcmp(b.data() + off, wbs, sizeof(wbs)) == 0;
+    printf("bluetoothd: WBS gate signature still present %u time(s)\n", wbsHits);
+    assert(gates == 1 && bm3Pages == 1 && wbsHits == 1);
 }
 
 int main(int argc, char **argv) {
